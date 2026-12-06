@@ -1,0 +1,420 @@
+name: Build APK Venz Race
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      GODOT_VERSION: "4.3"
+    steps:
+      - name: Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Pasang Godot dan export templates
+        run: |
+          set -e
+          BASE="https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable"
+          wget -q "$BASE/Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip" -O godot.zip
+          wget -q "$BASE/Godot_v${GODOT_VERSION}-stable_export_templates.tpz" -O templates.tpz
+          unzip -q godot.zip
+          sudo mv "Godot_v${GODOT_VERSION}-stable_linux.x86_64" /usr/local/bin/godot
+          sudo chmod +x /usr/local/bin/godot
+          mkdir -p "$HOME/.local/share/godot/export_templates/${GODOT_VERSION}.stable"
+          unzip -q templates.tpz -d tpl
+          mv tpl/templates/* "$HOME/.local/share/godot/export_templates/${GODOT_VERSION}.stable/"
+          godot --version
+
+      - name: Siapkan Android SDK
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "platform-tools" "build-tools;34.0.0" "platforms;android-34" "cmdline-tools;latest" || true
+          ls "$ANDROID_HOME"
+          ls "$ANDROID_HOME/build-tools"
+
+      - name: Tulis project Godot
+        run: |
+          mkdir -p game build
+          cd game
+          cat > Global.gd <<'GD_EOF'
+          extends Node
+          var username_aktif = ""
+          GD_EOF
+          cat > LoginUI.gd <<'GD_EOF'
+          extends CanvasLayer
+
+          var file_akun = "user://akun_venz_race.json"
+          @onready var input_user = $Panel/InputUsername
+          @onready var input_pass = $Panel/InputPassword
+          @onready var label_status = $Panel/LabelStatus
+
+          func _ready():
+          	$Panel/BtnLogin.pressed.connect(_on_btn_login_pressed)
+          	$Panel/BtnDaftar.pressed.connect(_on_btn_daftar_pressed)
+          	if not FileAccess.file_exists(file_akun):
+          		var f = FileAccess.open(file_akun, FileAccess.WRITE)
+          		f.store_string("{}")
+          		f.close()
+          		
+          	# BIKIN AKUN DEVELOPER OTOMATIS
+          	var akun = muat_semua_akun()
+          	if not akun.has("DEV_VENZ"):
+          		akun["DEV_VENZ"] = {
+          			"password": "admin123",
+          			"uang": 999999999,
+          			"level": 99,
+          			"is_dev": true,
+          			"kendaraan_dimiliki": ["SEMUA"],
+          			"kendaraan_aktif": "H2R",
+          			"karakter_dimiliki": ["SEMUA"],
+          			"karakter_aktif": "RIDER1"
+          		}
+          		simpan_semua_akun(akun)
+
+          func muat_semua_akun() -> Dictionary:
+          	var f = FileAccess.open(file_akun, FileAccess.READ)
+          	var data = JSON.parse_string(f.get_as_text())
+          	f.close()
+          	return {} if data == null else data
+
+          func simpan_semua_akun(data: Dictionary):
+          	var f = FileAccess.open(file_akun, FileAccess.WRITE)
+          	f.store_string(JSON.stringify(data))
+          	f.close()
+
+          func _on_btn_daftar_pressed():
+          	var u = input_user.text.strip_edges()
+          	var p = input_pass.text
+          	if u == "" or p == "": 
+          		label_status.text = "Isi semua kolom!"
+          		return
+          	var akun = muat_semua_akun()
+          	if akun.has(u):
+          		label_status.text = "Username sudah dipakai!"
+          		return
+          	akun[u] = {
+          		"password": p, "uang": 5000, "level": 1, "is_dev": false,
+          		"kendaraan_dimiliki": ["H2R", "GTR"], "kendaraan_aktif": "H2R",
+          		"karakter_dimiliki": ["RIDER1"], "karakter_aktif": "RIDER1"
+          	}
+          	simpan_semua_akun(akun)
+          	label_status.text = "Daftar sukses! Silakan Login."
+
+          func _on_btn_login_pressed():
+          	var u = input_user.text.strip_edges()
+          	var p = input_pass.text
+          	var akun = muat_semua_akun()
+          	if not akun.has(u):
+          		label_status.text = "Akun tidak ditemukan!"
+          		return
+          	if akun[u]["password"] != p:
+          		label_status.text = "Password salah!"
+          		return
+          	Global.username_aktif = u
+          	get_tree().change_scene_to_file("res://RaceGame.tscn")
+          GD_EOF
+          cat > PoliceCar.gd <<'GD_EOF'
+          extends CharacterBody2D
+          var speed = 400.0
+          var player = null
+          var is_chasing = false
+
+          func _ready():
+          	player = get_tree().get_first_node_in_group("player")
+          	add_to_group("police")
+
+          func _physics_process(delta):
+          	if not player or not is_chasing: return
+          	var jarak = global_position.distance_to(player.global_position)
+          	if jarak > 1500:
+          		is_chasing = false
+          		return
+          	var dir = (player.global_position - global_position).normalized()
+          	rotation = dir.angle()
+          	velocity = dir * speed
+          	move_and_slide()
+          	if jarak < 60:
+          		get_parent().kena_tabrakan() # Efek ketangkep
+          GD_EOF
+          cat > EnemyBike.gd <<'GD_EOF'
+          extends CharacterBody2D
+          var max_speed = 300.0
+          var handling = 2.0
+          var waypoints = []
+          var current_wp = 0
+          var color = Color.WHITE
+
+          @onready var sprite = $Sprite2D
+
+          func _ready():
+          	add_to_group("enemy")
+          	sprite.modulate = color
+
+          func _physics_process(delta):
+          	if waypoints.size() == 0: return
+          	var target = waypoints[current_wp]
+          	var direction = (target - global_position)
+          	rotation = lerp_angle(rotation, direction.angle(), handling * delta)
+          	velocity = Vector2(max_speed, 0).rotated(rotation)
+          	move_and_slide()
+          	if global_position.distance_to(target) < 50:
+          		current_wp = (current_wp + 1) % waypoints.size()
+          GD_EOF
+          cat > GarageUI.gd <<'GD_EOF'
+          extends CanvasLayer
+          @onready var game = get_parent()
+          @onready var tab_motor = $Panel/TabContainer/TabMotor/ScrollContainer/VBoxMotor
+          @onready var tab_mobil = $Panel/TabContainer/TabMobil/ScrollContainer/VBoxMobil
+          @onready var tab_karakter = $Panel/TabContainer/TabKarakter/ScrollContainer/VBoxKarakter
+          @onready var tab_kenalpot = $Panel/TabContainer/TabKenalpot/ScrollContainer/VBoxKenalpot
+          @onready var label_uang = $Panel/LabelUang
+
+          func _ready():
+          	$Panel/TabContainer.set_tab_title(0, "MOTOR")
+          	$Panel/TabContainer.set_tab_title(1, "MOBIL")
+          	$Panel/TabContainer.set_tab_title(2, "KARAKTER")
+          	$Panel/TabContainer.set_tab_title(3, "KENALPOT")
+          	refresh_garage()
+          	$Panel/BtnTutup.pressed.connect(func(): hide())
+          	$Panel/ColorPickerBodi.color_changed.connect(func(c): 
+          		game.warna_bodi = c; game.update_bike_stats(); game.simpan_progress()
+          	)
+
+          func refresh_garage():
+          	label_uang.text = "Uang: $" + str(game.uang_player)
+          	for t in [tab_motor, tab_mobil, tab_karakter, tab_kenalpot]:
+          		for c in t.get_children(): c.queue_free()
+          		
+          	# Tombol Motor
+          	for id in game.motor_database:
+          		var btn = Button.new()
+          		btn.custom_minimum_size = Vector2(0, 64)
+          		btn.add_theme_font_size_override("font_size", 26)
+          		var data = game.motor_database[id]
+          		btn.text = data.nama + (" (Miliki)" if id in game.kendaraan_dimiliki else " - $" + str(data.harga))
+          		btn.pressed.connect(func():
+          			if id not in game.kendaraan_dimiliki: game.beli_kendaraan(id)
+          			game.pilih_kendaraan(id); refresh_garage()
+          		)
+          		tab_motor.add_child(btn)
+          		
+          	# Tombol Mobil
+          	for id in game.mobil_database:
+          		var btn = Button.new()
+          		btn.custom_minimum_size = Vector2(0, 64)
+          		btn.add_theme_font_size_override("font_size", 26)
+          		var data = game.mobil_database[id]
+          		btn.text = data.nama + (" (Miliki)" if id in game.kendaraan_dimiliki else " - $" + str(data.harga))
+          		btn.pressed.connect(func():
+          			if id not in game.kendaraan_dimiliki: game.beli_kendaraan(id)
+          			game.pilih_kendaraan(id); refresh_garage()
+          		)
+          		tab_mobil.add_child(btn)
+          		
+          	# Tombol Karakter
+          	for id in game.karakter_database:
+          		var btn = Button.new()
+          		btn.custom_minimum_size = Vector2(0, 64)
+          		btn.add_theme_font_size_override("font_size", 26)
+          		var data = game.karakter_database[id]
+          		btn.text = data.nama + (" (Pilih)" if id in game.karakter_dimiliki else " - $" + str(data.harga))
+          		btn.pressed.connect(func():
+          			if id not in game.karakter_dimiliki: game.beli_karakter(id)
+          			game.pilih_karakter(id); refresh_garage()
+          		)
+          		tab_karakter.add_child(btn)
+          		
+          	# Tombol Kenalpot
+          	for id in game.exhaust_database:
+          		var btn = Button.new()
+          		btn.custom_minimum_size = Vector2(0, 64)
+          		btn.add_theme_font_size_override("font_size", 26)
+          		var data = game.exhaust_database[id]
+          		btn.text = data.nama + (" (Pilih)" if id in game.exhaust_dimiliki else " - $" + str(data.harga))
+          		if id == game.exhaust_aktif: btn.text += " [AKTIF]"
+          		btn.pressed.connect(func():
+          			if id not in game.exhaust_dimiliki: game.beli_exhaust(id)
+          			game.pilih_exhaust(id); refresh_garage()
+          		)
+          		tab_kenalpot.add_child(btn)
+          GD_EOF
+          cat > RaceGame.gd <<'GD_EOF'
+          extends Node2D
+
+          # ==========================================
+          # 1. DATABASE
+          # ==========================================
+          var motor_database = {
+          	"H2R": {"nama": "Kawasaki H2R", "harga": 0, "speed": 400, "accel": 15, "handling": 2.0, "color": Color(0.1, 0.8, 0.1)},
+          	"H2": {"nama": "Kawasaki H2", "harga": 5000, "speed": 350, "accel": 18, "handling": 2.5, "color": Color(0.5, 0.5, 0.5)},
+          	"ZX10R": {"nama": "Ninja ZX-10R", "harga": 7500, "speed": 340, "accel": 20, "handling": 3.0, "color": Color(0.9, 0.1, 0.1)},
+          	"DUCATI": {"nama": "Ducati Panigale V4", "harga": 12000, "speed": 360, "accel": 21, "handling": 3.1, "color": Color(0.8, 0.1, 0.1)},
+          	"R1M": {"nama": "Yamaha R1M", "harga": 8000, "speed": 345, "accel": 19, "handling": 2.8, "color": Color(0.1, 0.3, 0.9)},
+          	"CBR": {"nama": "Honda CBR1000", "harga": 7000, "speed": 335, "accel": 18, "handling": 2.9, "color": Color(0.9, 0.9, 0.9)},
+          	"GSXR": {"nama": "Suzuki GSX-R1000", "harga": 6500, "speed": 338, "accel": 17, "handling": 2.7, "color": Color(0.1, 0.6, 0.9)},
+          	"BMW": {"nama": "BMW S1000RR", "harga": 9000, "speed": 350, "accel": 19, "handling": 2.9, "color": Color(0.2, 0.2, 0.2)},
+          	"APRILIA": {"nama": "Aprilia RSV4", "harga": 9500, "speed": 355, "accel": 20, "handling": 3.0, "color": Color(0.9, 0.5, 0.1)},
+          	"MV": {"nama": "MV Agusta F4", "harga": 10000, "speed": 330, "accel": 17, "handling": 2.6, "color": Color(0.7, 0.1, 0.3)},
+          	"KTM": {"nama": "KTM RC 8C", "harga": 11000, "speed": 320, "accel": 18, "handling": 3.2, "color": Color(0.9, 0.4, 0.1)},
+          	"TRIUMPH": {"nama": "Triumph Speed Triple", "harga": 6000, "speed": 310, "accel": 16, "handling": 2.5, "color": Color(0.1, 0.7, 0.3)},
+          	"Z1000": {"nama": "Kawasaki Z1000", "harga": 5500, "speed": 300, "accel": 15, "handling": 2.4, "color": Color(0.3, 0.3, 0.3)},
+          	"MT10": {"nama": "Yamaha MT-10", "harga": 5800, "speed": 310, "accel": 17, "handling": 2.6, "color": Color(0.5, 0.1, 0.6)},
+          	"PANIGALE": {"nama": "Ducati Panigale V2", "harga": 8500, "speed": 320, "accel": 18, "handling": 2.9, "color": Color(0.8, 0.8, 0.8)}
+          }
+
+          var mobil_database = {
+          	"GTR": {"nama": "Nissan GT-R R35", "harga": 0, "speed": 380, "accel": 12, "handling": 2.2, "color": Color(0.8, 0.8, 0.8)},
+          	"SUPRA": {"nama": "Toyota Supra MK4", "harga": 6000, "speed": 350, "accel": 14, "handling": 2.0, "color": Color(0.9, 0.5, 0.1)},
+          	"LAMBO": {"nama": "Lamborghini Aventador", "harga": 15000, "speed": 410, "accel": 18, "handling": 2.8, "color": Color(0.9, 0.8, 0.1)},
+          	"FERRARI": {"nama": "Ferrari LaFerrari", "harga": 18000, "speed": 420, "accel": 19, "handling": 3.0, "color": Color(0.8, 0.1, 0.1)},
+          	"RX7": {"nama": "Mazda RX-7", "harga": 4500, "speed": 320, "accel": 13, "handling": 2.4, "color": Color(0.2, 0.8, 0.8)},
+          	"EVO": {"nama": "Mitsubishi Lancer Evo", "harga": 5000, "speed": 330, "accel": 15, "handling": 2.3, "color": Color(0.9, 0.1, 0.1)},
+          	"STI": {"nama": "Subaru WRX STI", "harga": 5200, "speed": 335, "accel": 14, "handling": 2.4, "color": Color(0.1, 0.3, 0.9)},
+          	"CIVIC": {"nama": "Honda Civic Type R", "harga": 4000, "speed": 300, "accel": 13, "handling": 2.5, "color": Color(0.9, 0.9, 0.9)},
+          	"PORSCHE": {"nama": "Porsche 911 GT3", "harga": 14000, "speed": 400, "accel": 17, "handling": 2.9, "color": Color(0.9, 0.8, 0.1)},
+          	"MCLAREN": {"nama": "McLaren 720S", "harga": 20000, "speed": 430, "accel": 20, "handling": 3.1, "color": Color(0.9, 0.4, 0.1)},
+          	"AUDI": {"nama": "Audi R8", "harga": 13000, "speed": 390, "accel": 16, "handling": 2.7, "color": Color(0.5, 0.5, 0.5)},
+          	"AMG": {"nama": "Mercedes AMG GT", "harga": 12500, "speed": 385, "accel": 16, "handling": 2.8, "color": Color(0.2, 0.2, 0.2)},
+          	"CHALLENGER": {"nama": "Dodge Challenger", "harga": 7000, "speed": 340, "accel": 14, "handling": 2.0, "color": Color(0.1, 0.6, 0.3)},
+          	"MUSTANG": {"nama": "Ford Mustang GT", "harga": 7500, "speed": 345, "accel": 15, "handling": 2.1, "color": Color(0.1, 0.1, 0.6)},
+          	"BUGATTI": {"nama": "Bugatti Chiron", "harga": 30000, "speed": 450, "accel": 22, "handling": 3.2, "color": Color(0.1, 0.1, 0.8)}
+          }
+
+          var karakter_database = {
+          	"RIDER1": {"nama": "Rider Hijau", "harga": 0, "warna": Color(0.1, 0.8, 0.1)},
+          	"RIDER2": {"nama": "Rider Merah", "harga": 0, "warna": Color(0.9, 0.1, 0.1)},
+          	"RIDER3": {"nama": "Rider Biru", "harga": 1500, "warna": Color(0.1, 0.3, 0.9)},
+          	"RIDER4": {"nama": "Rider Hitam", "harga": 2000, "warna": Color(0.1, 0.1, 0.1)},
+          	"RIDER5": {"nama": "Rider Putih", "harga": 2000, "warna": Color(0.9, 0.9, 0.9)},
+          	"RIDER6": {"nama": "Rider Emas", "harga": 5000, "warna": Color(0.9, 0.8, 0.1)},
+          	"RIDER7": {"nama": "Rider Ungu", "harga": 3000, "warna": Color(0.5, 0.1, 0.6)},
+          	"RIDER8": {"nama": "Rider Oranye", "harga": 2500, "warna": Color(0.9, 0.5, 0.1)},
+          	"RIDER9": {"nama": "Rider Pink", "harga": 3500, "warna": Color(0.9, 0.3, 0.6)},
+          	"RIDER10": {"nama": "Rider Cyan", "harga": 3000, "warna": Color(0.1, 0.8, 0.8)},
+          	"RIDER11": {"nama": "Rider Army", "harga": 4000, "warna": Color(0.3, 0.4, 0.2)},
+          	"RIDER12": {"nama": "Rider Chrome", "harga": 6000, "warna": Color(0.7, 0.7, 0.8)},
+          	"RIDER13": {"nama": "Rider Neon", "harga": 7500, "warna": Color(0.2, 1.0, 0.2)},
+          	"RIDER14": {"nama": "Rider Darah", "harga": 8000, "warna": Color(0.5, 0.0, 0.0)},
+          	"RIDER15": {"nama": "Rider Legenda", "harga": 15000, "warna": Color(1.0, 0.9, 0.4)}
+          }
+
+          var exhaust_database = {
+          	"STANDAR": {"nama": "Kenalpot Standar", "harga": 0, "bonus_speed": 0},
+          	"SPORT": {"nama": "Kenalpot Sport", "harga": 2000, "bonus_speed": 5},
+          	"RACING": {"nama": "Kenalpot Racing", "harga": 4000, "bonus_speed": 10},
+          	"DEEP": {"nama": "Kenalpot Deep Bass", "harga": 3000, "bonus_speed": 0}
+          }
+
+          # ==========================================
+          # 2. VARIABEL GAMEPLAY
+          # ==========================================
+          var uang_player = 5000
+          var level_karier = 1
+          var is_dev_mode = false
+          var kendaraan_dimiliki = ["H2R", "GTR"]
+          var kendaraan_aktif = "H2R"
+          var karakter_dimiliki = ["RIDER1"]
+          var karakter_aktif = "RIDER1"
+          var exhaust_dimiliki = ["STANDAR"]
+          var exhaust_aktif = "STANDAR"
+          var sound_path = ""
+          var warna_bodi = Color(1, 1, 1)
+
+          var upgrade_speed = 0
+          var upgrade_accel = 0
+          var upgrade_turbo = 0
+          var turbo_charge = 100.0
+          var is_racing = true
+          var speed = 0.0
+          var max_speed = 300.0
+          var accel = 15.0
+          var handling = 2.5
+          var is_mode_mobil = false
+          var shake_intensity = 0.0
+          var near_miss_cooldown = 0.0
+          var bounty_level = 0
+          var polisi_aktif = []
+          var cuaca_sekarang = "siang"
+          var tabrakan_cooldown = 0.0
+          var accel_scale = 30.0
+          var t_gas = false
+          var t_rem = false
+          var t_kiri = false
+          var t_kanan = false
+          var t_turbo = false
+
+          var waypoints = []
+          var enemy_scene = preload("res://EnemyBike.tscn")
+          var polisi_scene = preload("res://PoliceCar.tscn")
+
+          # Referensi Node
+          @onready var bike_sprite = $PlayerBike
+          @onready var camera = $PlayerBike/Camera2D
+          @onready var cuaca_node = $Cuaca
+          @onready var hujan_particles = $Cuaca/Hujan
+          @onready var audio_engine = $AudioStreamPlayer2D
+
+          # ==========================================
+          # 3. READY & LOAD DATA
+          # ==========================================
+          func _ready():
+          	muat_progress()
+          	update_bike_stats()
+          	setup_circuit()
+          	spawn_enemies()
+          	update_ui_uang()
+          	update_ui_bounty()
+          	atur_cuaca("siang")
+          	
+          	# Hubungkan Tombol UI
+          	var btn_garasi = get_node_or_null("UI/BtnGarasi")
+          	if btn_garasi:
+          		btn_garasi.pressed.connect(func():
+          			$GarageUI.refresh_garage()
+          			$GarageUI.show()
+          		)
+          	
+          	var btn_logout = get_node_or_null("UI/BtnLogout")
+          	if btn_logout: 
+          		btn_logout.pressed.connect(func():
+          			simpan_progress()
+          			Global.username_aktif = ""
+          			get_tree().change_scene_to_file("res://LoginUI.tscn")
+          		)
+          	
+          	var btn_cuaca = get_node_or_null("UI/BtnCuaca")
+          	if btn_cuaca:
+          		btn_cuaca.pressed.connect(func():
+          			if cuaca_sekarang == "siang": atur_cuaca("malam")
+          			elif cuaca_sekarang == "malam": atur_cuaca("hujan")
+          			else: atur_cuaca("siang")
+          		)
+          	
+          	buat_kontrol_sentuh()
+
+          func muat_progress():
+          	if Global.username_aktif == "": return
+          	var f = FileAccess.open("user://akun_venz_race.json", FileAccess.READ)
+          	if f == null: return
+          	var semua_akun = JSON.parse_string(f.get_as_text())
+          	f.close()
+          	
+          	if semua_akun and semua_akun.has(Global.username_aktif):
+          		var akun = semua_akun[Global.username_aktif]
+          		is_dev_mode = akun.get("is_dev", false)
+          		uang_player = akun.get("uang", 5000)
+          		level_karier = akun.get("level", 1)
+          		
+          		if is_dev_mode:
+          			kendaraan_dimiliki = []
+          			for id in motor_database: kendaraan_dimiliki.append(id)
+          			for id in mobil_database: kendaraan_dimiliki.append(id)
+          			karakter_dimiliki = []
+          			for id in karakter_
